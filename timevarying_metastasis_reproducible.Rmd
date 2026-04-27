@@ -1,0 +1,1098 @@
+---
+title: "Time-varying clinical and genomic effects on time to first metastasis"
+author: "Joey Qiu"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+set.seed(629)
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.width = 10,
+  fig.height = 5.5,
+  dpi = 300
+)
+options(stringsAsFactors = FALSE)
+```
+
+# Analysis goal
+
+This R Markdown document reproduces the time-varying survival analysis for baseline non-metastatic prostate cancer patients in MSK-CHORD. The workflow starts from the public MSK-CHORD cBioPortal data files, reconstructs the time-to-first-metastasis endpoint, builds the genomic modeling cohort, and then fits the standard Cox, log-time interaction Cox, and piecewise Cox models used in the submitted analysis.
+
+# Packages
+
+```{r packages}
+library(data.table)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(survival)
+library(knitr)
+```
+
+# Helper functions
+
+```{r helpers}
+fmt_num <- function(x, digits = 3) {
+  ifelse(is.na(x), NA_character_, formatC(x, format = "f", digits = digits))
+}
+
+fmt_p <- function(x, digits = 3) {
+  ifelse(is.na(x), NA_character_, format.pval(x, digits = digits, eps = 0.001))
+}
+
+count_pct_str <- function(n, denom, digits = 1) {
+  ifelse(
+    is.na(n) | is.na(denom) | denom == 0,
+    NA_character_,
+    paste0(n, " (", formatC(100 * n / denom, format = "f", digits = digits), "%)")
+  )
+}
+
+median_iqr_str <- function(x, digits = 1) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) return(NA_character_)
+  q <- stats::quantile(x, probs = c(0.25, 0.50, 0.75), na.rm = TRUE)
+  paste0(
+    formatC(q[2], format = "f", digits = digits),
+    " (", formatC(q[1], format = "f", digits = digits),
+    ", ", formatC(q[3], format = "f", digits = digits), ")"
+  )
+}
+
+safe_numeric <- function(x) {
+  suppressWarnings(as.numeric(x))
+}
+
+as_binary01 <- function(x) {
+  if (is.factor(x)) x <- as.character(x)
+  if (is.logical(x)) return(as.integer(ifelse(is.na(x), FALSE, x)))
+  x_num <- suppressWarnings(as.numeric(x))
+  as.integer(ifelse(is.na(x_num), 0L, x_num != 0))
+}
+
+safe_factor01 <- function(x) {
+  x <- ifelse(is.na(x), 0L, x)
+  factor(x, levels = c(0, 1), labels = c("0", "1"))
+}
+
+pick_col <- function(dat, candidates) {
+  hit <- candidates[candidates %in% names(dat)]
+  if (length(hit) == 0) {
+    stop("None of the required columns were found: ", paste(candidates, collapse = ", "))
+  }
+  hit[1]
+}
+
+collapse_rare_factor <- function(x, min_n = 1, rare_label = "Other/Rare") {
+  x <- factor(x)
+  if (min_n <= 1) return(droplevels(x))
+  tab <- table(x, useNA = "no")
+  rare_levels <- names(tab)[tab < min_n]
+  x_chr <- as.character(x)
+  x_chr[x_chr %in% rare_levels] <- rare_label
+  factor(x_chr)
+}
+
+set_ref_most_common <- function(x) {
+  x <- droplevels(factor(x))
+  tab <- sort(table(x), decreasing = TRUE)
+  if (length(tab) == 0) return(x)
+  stats::relevel(x, ref = names(tab)[1])
+}
+
+term_label <- function(term) {
+  out <- dplyr::recode(
+    term,
+    "CURRENT_AGE" = "Age at baseline",
+    "PRIOR_PRIOR" = "Prior medications vs no prior medications",
+    "PRIOR_UNKNOWN" = "Unknown prior status vs no prior medications",
+    "TMB_NONSYN" = "Nonsynonymous TMB",
+    "SAMPLE_COVERAGE" = "Sample coverage",
+    "GENE_PANEL" = "Sequencing panel",
+    "GLOBAL" = "Global test",
+    "MUT_TP53_N" = "TP53 alteration",
+    "MUT_DDR_ANY_N" = "Any DNA damage response gene alteration",
+    "CNA_PTEN_LOSS_N" = "PTEN copy-number loss",
+    "AR_GAIN" = "AR copy-number gain",
+    "tt(PRIOR_PRIOR)" = "Prior medications x log(time)",
+    "tt(PRIOR_UNKNOWN)" = "Unknown prior status x log(time)",
+    "tt(AR_GAIN)" = "AR copy-number gain x log(time)",
+    .default = term
+  )
+  out <- stringr::str_replace(out, "^GENE_PANEL", "Sequencing panel: ")
+  out
+}
+
+cox_coef_table <- function(fit, model_name) {
+  s <- summary(fit)
+  coef_tab <- as.data.frame(s$coefficients)
+  conf_tab <- as.data.frame(s$conf.int)
+  coef_tab$term <- rownames(coef_tab)
+  conf_tab$term <- rownames(conf_tab)
+  rownames(coef_tab) <- NULL
+  rownames(conf_tab) <- NULL
+  coef_col <- pick_col(coef_tab, c("coef"))
+  se_col <- if ("robust se" %in% names(coef_tab)) "robust se" else pick_col(coef_tab, c("se(coef)"))
+  p_col <- pick_col(coef_tab, c("Pr(>|z|)", "p"))
+  hr_col <- pick_col(conf_tab, c("exp(coef)"))
+  low_col <- pick_col(conf_tab, c("lower .95"))
+  high_col <- pick_col(conf_tab, c("upper .95"))
+  out <- coef_tab %>%
+    select(term, coef = all_of(coef_col), se = all_of(se_col), p.value = all_of(p_col)) %>%
+    left_join(
+      conf_tab %>% select(term, HR = all_of(hr_col), conf.low = all_of(low_col), conf.high = all_of(high_col)),
+      by = "term"
+    ) %>%
+    mutate(
+      model = model_name,
+      label = term_label(term),
+      HR_CI = paste0(fmt_num(HR), " (", fmt_num(conf.low), ", ", fmt_num(conf.high), ")"),
+      p_value = fmt_p(p.value)
+    ) %>%
+    select(model, term, label, coef, se, HR, conf.low, conf.high, p.value, HR_CI, p_value)
+  out
+}
+
+zph_to_df <- function(ph_obj, model_name) {
+  out <- as.data.frame(ph_obj$table)
+  out$term <- rownames(out)
+  rownames(out) <- NULL
+  out %>%
+    mutate(
+      model = model_name,
+      label = term_label(term),
+      p_value = fmt_p(p)
+    ) %>%
+    select(model, term, label, chisq, df, p, p_value)
+}
+
+make_lrt <- function(fit_reduced, fit_full, comparison_name) {
+  ll0 <- as.numeric(logLik(fit_reduced))
+  ll1 <- as.numeric(logLik(fit_full))
+  df0 <- attr(logLik(fit_reduced), "df")
+  df1 <- attr(logLik(fit_full), "df")
+  stat <- 2 * (ll1 - ll0)
+  df_diff <- df1 - df0
+  pval <- stats::pchisq(stat, df = df_diff, lower.tail = FALSE)
+  data.frame(
+    comparison = comparison_name,
+    reduced_logLik = ll0,
+    full_logLik = ll1,
+    LRT_statistic = stat,
+    df = df_diff,
+    p_value = pval,
+    p_value_formatted = fmt_p(pval),
+    AIC_reduced = AIC(fit_reduced),
+    AIC_full = AIC(fit_full)
+  )
+}
+
+get_coef_name <- function(fit, wanted) {
+  cn <- names(stats::coef(fit))
+  if (wanted %in% cn) return(wanted)
+  stop("Coefficient name not found: ", wanted)
+}
+
+hr_time_curve <- function(fit, base_term, tv_term, label, times, log_time_eps = 0.10) {
+  base_term <- get_coef_name(fit, base_term)
+  tv_term <- get_coef_name(fit, tv_term)
+  b <- stats::coef(fit)
+  V <- stats::vcov(fit)
+  beta <- b[base_term]
+  gamma <- b[tv_term]
+  bind_rows(lapply(times, function(tt) {
+    ltt <- log(pmax(tt, log_time_eps))
+    log_hr <- beta + gamma * ltt
+    var_log_hr <- V[base_term, base_term] +
+      (ltt^2) * V[tv_term, tv_term] +
+      2 * ltt * V[base_term, tv_term]
+    se_log_hr <- sqrt(var_log_hr)
+    data.frame(
+      contrast = label,
+      time_years = tt,
+      log_HR = as.numeric(log_hr),
+      se_log_HR = as.numeric(se_log_hr),
+      HR = as.numeric(exp(log_hr)),
+      conf.low = as.numeric(exp(log_hr - 1.96 * se_log_hr)),
+      conf.high = as.numeric(exp(log_hr + 1.96 * se_log_hr))
+    )
+  }))
+}
+
+extract_one_coef_hr <- function(fit, term, label, time_band) {
+  cn <- names(stats::coef(fit))
+  if (!term %in% cn) {
+    return(data.frame(
+      term = term, label = label, time_band = time_band,
+      log_HR = NA_real_, se_log_HR = NA_real_, HR = NA_real_,
+      conf.low = NA_real_, conf.high = NA_real_, p.value = NA_real_
+    ))
+  }
+  b <- stats::coef(fit)[term]
+  V <- stats::vcov(fit)
+  se <- sqrt(V[term, term])
+  z <- b / se
+  pval <- 2 * stats::pnorm(abs(z), lower.tail = FALSE)
+  data.frame(
+    term = term,
+    label = label,
+    time_band = time_band,
+    log_HR = as.numeric(b),
+    se_log_HR = as.numeric(se),
+    HR = as.numeric(exp(b)),
+    conf.low = as.numeric(exp(b - 1.96 * se)),
+    conf.high = as.numeric(exp(b + 1.96 * se)),
+    p.value = as.numeric(pval)
+  )
+}
+
+km_to_df <- function(sfit, strata_clean_fun = NULL) {
+  s <- summary(sfit)
+  if (length(s$time) == 0) return(data.frame())
+  strata <- if (!is.null(s$strata)) as.character(s$strata) else rep("Overall", length(s$time))
+  if (!is.null(strata_clean_fun)) strata <- strata_clean_fun(strata)
+  data.frame(
+    time = s$time,
+    surv = s$surv,
+    lower = s$lower,
+    upper = s$upper,
+    n_risk = s$n.risk,
+    n_event = s$n.event,
+    n_censor = s$n.censor,
+    strata = strata
+  )
+}
+
+clean_km_for_plot <- function(df) {
+  df %>%
+    mutate(
+      surv = ifelse(is.finite(surv), pmin(pmax(surv, 0), 1), NA_real_),
+      lower = ifelse(is.finite(lower), pmin(pmax(lower, 0), 1), NA_real_),
+      upper = ifelse(is.finite(upper), pmin(pmax(upper, 0), 1), NA_real_)
+    ) %>%
+    filter(is.finite(time), is.finite(surv))
+}
+
+theme_paper <- function(base_size = 12) {
+  theme_bw(base_size = base_size) +
+    theme(
+      plot.title = element_text(face = "bold", size = base_size + 2, hjust = 0),
+      plot.subtitle = element_text(size = base_size - 1, hjust = 0, margin = margin(b = 6)),
+      plot.title.position = "plot",
+      axis.title = element_text(face = "bold"),
+      axis.text = element_text(color = "grey20"),
+      panel.grid.major = element_line(color = "grey88", linewidth = 0.30),
+      panel.grid.minor = element_blank(),
+      panel.border = element_rect(color = "grey35", fill = NA, linewidth = 0.45),
+      strip.background = element_rect(fill = "grey94", color = "grey35", linewidth = 0.45),
+      strip.text = element_text(face = "bold", size = base_size - 1, margin = margin(t = 5, b = 5)),
+      legend.position = "top",
+      legend.title = element_text(face = "bold"),
+      panel.spacing.x = grid::unit(0.65, "lines"),
+      plot.margin = margin(t = 8, r = 12, b = 8, l = 8)
+    )
+}
+```
+
+# Source data
+
+```{r source-data}
+msk_chord_base_url <- "https://media.githubusercontent.com/media/cBioPortal/datahub/refs/heads/master/public/msk_chord_2024"
+url_file <- function(filename) paste0(msk_chord_base_url, "/", filename)
+
+read_cbio_clinical <- function(filename) {
+  raw_lines <- readLines(url_file(filename), warn = FALSE)
+  raw_lines <- raw_lines[nzchar(raw_lines)]
+  if (length(raw_lines) >= 5) {
+    raw_lines <- raw_lines[-c(2, 3, 4, 5)]
+  }
+  con <- textConnection(raw_lines)
+  on.exit(close(con), add = TRUE)
+  read.delim(
+    con,
+    sep = "\t",
+    header = TRUE,
+    stringsAsFactors = FALSE,
+    check.names = FALSE,
+    quote = "",
+    comment.char = ""
+  )
+}
+
+sample_raw <- read_cbio_clinical("data_clinical_sample.txt")
+patient_raw <- read_cbio_clinical("data_clinical_patient.txt")
+
+dx <- data.table::fread(url_file("data_timeline_diagnosis.txt"), sep = "\t", header = TRUE, data.table = FALSE, showProgress = FALSE)
+ts <- data.table::fread(url_file("data_timeline_tumor_sites.txt"), sep = "\t", header = TRUE, data.table = FALSE, showProgress = FALSE)
+cp <- data.table::fread(url_file("data_timeline_cancer_presence.txt"), sep = "\t", header = TRUE, data.table = FALSE, showProgress = FALSE)
+mut <- data.table::fread(url_file("data_mutations.txt"), sep = "\t", skip = "Hugo_Symbol", data.table = FALSE, showProgress = FALSE)
+cna <- data.table::fread(url_file("data_cna.txt"), sep = "\t", header = TRUE, data.table = FALSE, showProgress = FALSE)
+
+list(
+  clinical_sample_rows = nrow(sample_raw),
+  clinical_patient_rows = nrow(patient_raw),
+  diagnosis_rows = nrow(dx),
+  tumor_site_rows = nrow(ts),
+  cancer_presence_rows = nrow(cp),
+  mutation_rows = nrow(mut),
+  cna_rows = nrow(cna)
+)
+```
+
+# Cohort and endpoint construction from raw data
+
+```{r preprocess-clinical}
+sample <- sample_raw %>%
+  transmute(
+    SAMPLE_ID = .data[[pick_col(sample_raw, c("#Sample Identifier", "Sample Identifier", "SAMPLE_ID"))]],
+    PATIENT_ID = .data[[pick_col(sample_raw, c("Patient Identifier", "#Patient Identifier", "PATIENT_ID"))]],
+    CANCER_TYPE = .data[[pick_col(sample_raw, c("Cancer Type", "CANCER_TYPE"))]],
+    SAMPLE_TYPE = .data[[pick_col(sample_raw, c("Sample Type", "SAMPLE_TYPE"))]],
+    SAMPLE_CLASS = .data[[pick_col(sample_raw, c("Sample Class", "SAMPLE_CLASS"))]],
+    METASTATIC_SITE = .data[[pick_col(sample_raw, c("Metastatic Site", "METASTATIC_SITE"))]],
+    PRIMARY_SITE = .data[[pick_col(sample_raw, c("Primary Tumor Site", "PRIMARY_SITE"))]],
+    CANCER_TYPE_DETAILED = .data[[pick_col(sample_raw, c("Cancer Type Detailed", "CANCER_TYPE_DETAILED"))]],
+    GENE_PANEL = .data[[pick_col(sample_raw, c("Gene Panel", "GENE_PANEL"))]],
+    SAMPLE_COVERAGE = .data[[pick_col(sample_raw, c("Sample coverage", "SAMPLE_COVERAGE"))]],
+    ONCOTREE_CODE = .data[[pick_col(sample_raw, c("Oncotree Code", "ONCOTREE_CODE"))]],
+    TMB_NONSYN = .data[[pick_col(sample_raw, c("TMB (nonsynonymous)", "TMB_NONSYN"))]]
+  )
+
+patient <- patient_raw %>%
+  transmute(
+    PATIENT_ID = .data[[pick_col(patient_raw, c("#Patient Identifier", "Patient Identifier", "PATIENT_ID"))]],
+    SEX = .data[[pick_col(patient_raw, c("Sex", "SEX"))]],
+    RACE = .data[[pick_col(patient_raw, c("Race", "RACE"))]],
+    ETHNICITY = .data[[pick_col(patient_raw, c("Ethnicity", "ETHNICITY"))]],
+    CURRENT_AGE = .data[[pick_col(patient_raw, c("Current Age", "CURRENT_AGE"))]],
+    STAGE_HIGHEST_RECORDED = .data[[pick_col(patient_raw, c("Stage (Highest Recorded)", "STAGE_HIGHEST_RECORDED"))]],
+    N_TUMOR_REGISTRY = .data[[pick_col(patient_raw, c("Number of Tumor Registry Entries", "N_TUMOR_REGISTRY"))]],
+    PRIOR_TX_TO_MSK_NLP = .data[[pick_col(patient_raw, c("Prior Treatment to MSK (NLP)", "PRIOR_TX_TO_MSK_NLP"))]],
+    OS_MONTHS = .data[[pick_col(patient_raw, c("Overall Survival (Months)", "OS_MONTHS"))]],
+    OS_STATUS = .data[[pick_col(patient_raw, c("Overall Survival Status", "OS_STATUS"))]],
+    NLP_BONE = .data[[pick_col(patient_raw, c("Tumor Site: Bone (NLP)", "NLP_BONE"))]],
+    NLP_LUNG = .data[[pick_col(patient_raw, c("Tumor Site: Lung (NLP)", "NLP_LUNG"))]],
+    NLP_LIVER = .data[[pick_col(patient_raw, c("Tumor Site: Liver (NLP)", "NLP_LIVER"))]],
+    NLP_CNS_BRAIN = .data[[pick_col(patient_raw, c("Tumor Site: CNS/Brain (NLP)", "NLP_CNS_BRAIN"))]],
+    NLP_LYMPH_NODE = .data[[pick_col(patient_raw, c("Tumor Site: Lymph Node (NLP)", "NLP_LYMPH_NODE"))]],
+    NLP_PLEURA = .data[[pick_col(patient_raw, c("Tumor Site: Pleura (NLP)", "NLP_PLEURA"))]],
+    NLP_ADRENAL = .data[[pick_col(patient_raw, c("Tumor Site: Adrenal Glands (NLP)", "NLP_ADRENAL"))]],
+    NLP_REPRO = .data[[pick_col(patient_raw, c("Tumor Site: Reproductive Organs (NLP)", "NLP_REPRO"))]],
+    NLP_OTHER = .data[[pick_col(patient_raw, c("Tumor Site: Other (NLP)", "NLP_OTHER"))]]
+  )
+
+prostate_ids <- sample %>%
+  filter(CANCER_TYPE == "Prostate Cancer") %>%
+  distinct(PATIENT_ID) %>%
+  pull(PATIENT_ID)
+
+dx_p <- dx %>% filter(PATIENT_ID %in% prostate_ids)
+ts_p <- ts %>% filter(PATIENT_ID %in% prostate_ids)
+cp_p <- cp %>% filter(PATIENT_ID %in% prostate_ids)
+
+t0 <- dx_p %>%
+  group_by(PATIENT_ID) %>%
+  summarise(t0 = min(START_DATE, na.rm = TRUE), .groups = "drop")
+
+met_sites_main <- c(
+  "Bone", "Lung", "Liver", "CNS/Brain", "Pleura",
+  "Intra-Abdominal", "Adrenal Glands", "Lymph Nodes"
+)
+
+dx_base <- dx_p %>%
+  mutate(
+    met_stage4 = (!is.na(STAGE_CDM_DERIVED) & STAGE_CDM_DERIVED == "Stage 4"),
+    met_distant = stringr::str_detect(tolower(SUMMARY), "distant"),
+    met_flag_dx = met_stage4 | met_distant
+  ) %>%
+  group_by(PATIENT_ID) %>%
+  summarise(baseline_met_dx = any(met_flag_dx, na.rm = TRUE), .groups = "drop")
+
+ts_base <- ts_p %>%
+  filter(!is.na(TUMOR_SITE)) %>%
+  filter(TUMOR_SITE %in% met_sites_main) %>%
+  left_join(t0, by = "PATIENT_ID") %>%
+  group_by(PATIENT_ID) %>%
+  summarise(baseline_met_ts = any(START_DATE <= t0, na.rm = TRUE), .groups = "drop")
+
+baseline_met <- t0 %>%
+  left_join(dx_base, by = "PATIENT_ID") %>%
+  left_join(ts_base, by = "PATIENT_ID") %>%
+  mutate(
+    baseline_met_dx = ifelse(is.na(baseline_met_dx), FALSE, baseline_met_dx),
+    baseline_met_ts = ifelse(is.na(baseline_met_ts), FALSE, baseline_met_ts),
+    baseline_met = baseline_met_dx | baseline_met_ts
+  )
+
+ids_m0 <- baseline_met %>% filter(!baseline_met) %>% pull(PATIENT_ID)
+
+dx_m0 <- dx_p %>% filter(PATIENT_ID %in% ids_m0)
+ts_m0 <- ts_p %>% filter(PATIENT_ID %in% ids_m0)
+cp_m0 <- cp_p %>% filter(PATIENT_ID %in% ids_m0)
+t0_m0 <- t0 %>% filter(PATIENT_ID %in% ids_m0)
+
+tM_ts_m0 <- ts_m0 %>%
+  filter(!is.na(TUMOR_SITE)) %>%
+  filter(TUMOR_SITE %in% met_sites_main) %>%
+  left_join(t0_m0, by = "PATIENT_ID") %>%
+  filter(START_DATE > t0) %>%
+  group_by(PATIENT_ID) %>%
+  summarise(tM = min(START_DATE, na.rm = TRUE), .groups = "drop")
+
+tC_m0 <- bind_rows(
+  dx_m0 %>% transmute(PATIENT_ID, d = START_DATE),
+  ts_m0 %>% transmute(PATIENT_ID, d = START_DATE),
+  cp_m0 %>% transmute(PATIENT_ID, d = START_DATE)
+) %>%
+  group_by(PATIENT_ID) %>%
+  summarise(tC = max(d, na.rm = TRUE), .groups = "drop")
+
+ttm_m0 <- t0_m0 %>%
+  left_join(tM_ts_m0, by = "PATIENT_ID") %>%
+  left_join(tC_m0, by = "PATIENT_ID") %>%
+  mutate(
+    has_event = !is.na(tM),
+    TTM_event = as.integer(has_event & tM <= tC),
+    TTM_days = ifelse(TTM_event == 1L, tM - t0, tC - t0),
+    TTM_years = TTM_days / 365.25
+  ) %>%
+  select(PATIENT_ID, t0, tM, tC, TTM_days, TTM_years, TTM_event)
+
+patient_cov <- patient %>%
+  filter(PATIENT_ID %in% ids_m0) %>%
+  select(
+    PATIENT_ID, SEX, RACE, ETHNICITY, CURRENT_AGE, STAGE_HIGHEST_RECORDED,
+    N_TUMOR_REGISTRY, PRIOR_TX_TO_MSK_NLP, OS_MONTHS, OS_STATUS,
+    NLP_BONE, NLP_LUNG, NLP_LIVER, NLP_CNS_BRAIN, NLP_LYMPH_NODE,
+    NLP_PLEURA, NLP_ADRENAL, NLP_REPRO, NLP_OTHER
+  )
+
+sample_cov <- sample %>%
+  filter(PATIENT_ID %in% ids_m0) %>%
+  arrange(PATIENT_ID, SAMPLE_ID) %>%
+  group_by(PATIENT_ID) %>%
+  slice(1) %>%
+  ungroup() %>%
+  select(
+    PATIENT_ID, SAMPLE_ID, CANCER_TYPE, CANCER_TYPE_DETAILED,
+    SAMPLE_TYPE, SAMPLE_CLASS, PRIMARY_SITE, METASTATIC_SITE,
+    GENE_PANEL, SAMPLE_COVERAGE, ONCOTREE_CODE, TMB_NONSYN
+  )
+
+analysis_m0 <- ttm_m0 %>%
+  left_join(patient_cov, by = "PATIENT_ID") %>%
+  left_join(sample_cov, by = "PATIENT_ID") %>%
+  mutate(
+    CURRENT_AGE = safe_numeric(CURRENT_AGE),
+    N_TUMOR_REGISTRY = safe_numeric(N_TUMOR_REGISTRY),
+    OS_MONTHS = safe_numeric(OS_MONTHS),
+    TMB_NONSYN = safe_numeric(TMB_NONSYN),
+    SAMPLE_COVERAGE = safe_numeric(SAMPLE_COVERAGE),
+    across(c(SEX, RACE, ETHNICITY, STAGE_HIGHEST_RECORDED, PRIOR_TX_TO_MSK_NLP,
+             SAMPLE_TYPE, SAMPLE_CLASS, GENE_PANEL, ONCOTREE_CODE,
+             NLP_BONE, NLP_LUNG, NLP_LIVER, NLP_CNS_BRAIN, NLP_LYMPH_NODE,
+             NLP_PLEURA, NLP_ADRENAL, NLP_REPRO, NLP_OTHER), factor),
+    outcome_group = factor(ifelse(TTM_event == 1, "Metastasis", "Censored"),
+                           levels = c("Censored", "Metastasis"))
+  )
+
+cohort_flow <- data.frame(
+  Step = c(
+    "All prostate cancer patients",
+    "Excluded as baseline metastatic",
+    "Included as baseline non-metastatic",
+    "Observed metastasis during follow-up",
+    "Censored without observed metastasis"
+  ),
+  n = c(
+    length(prostate_ids),
+    sum(baseline_met$baseline_met, na.rm = TRUE),
+    nrow(analysis_m0),
+    sum(analysis_m0$TTM_event == 1, na.rm = TRUE),
+    sum(analysis_m0$TTM_event == 0, na.rm = TRUE)
+  )
+)
+
+knitr::kable(cohort_flow, caption = "Cohort flow from source MSK-CHORD files.")
+```
+
+# Genomic feature construction
+
+```{r genomics}
+genes_focus <- c("TP53", "PTEN", "SPOP", "AR", "BRCA2", "ATM", "CDK12", "RB1")
+
+mut_feat <- mut %>%
+  transmute(SAMPLE_ID = Tumor_Sample_Barcode, GENE = Hugo_Symbol) %>%
+  filter(SAMPLE_ID %in% analysis_m0$SAMPLE_ID) %>%
+  filter(GENE %in% genes_focus) %>%
+  distinct(SAMPLE_ID, GENE) %>%
+  mutate(val = 1L) %>%
+  tidyr::pivot_wider(names_from = GENE, values_from = val, values_fill = 0L, names_prefix = "MUT_")
+
+ddr_genes <- c("BRCA1", "BRCA2", "ATM", "ATR", "CHEK2", "PALB2", "RAD51", "FANCA", "FANCD2", "CDK12")
+
+ddr_feat <- mut %>%
+  transmute(SAMPLE_ID = Tumor_Sample_Barcode, GENE = Hugo_Symbol) %>%
+  filter(SAMPLE_ID %in% analysis_m0$SAMPLE_ID) %>%
+  mutate(DDR = as.integer(GENE %in% ddr_genes)) %>%
+  group_by(SAMPLE_ID) %>%
+  summarise(MUT_DDR_ANY = as.integer(any(DDR == 1L, na.rm = TRUE)), .groups = "drop")
+
+cna_genes_focus <- c("PTEN", "AR", "RB1")
+cna_sample_cols <- setdiff(names(cna), c("Hugo_Symbol", "Entrez_Gene_Id"))
+
+cna_long <- cna %>%
+  filter(Hugo_Symbol %in% cna_genes_focus) %>%
+  tidyr::pivot_longer(cols = all_of(cna_sample_cols), names_to = "SAMPLE_ID", values_to = "CNA") %>%
+  filter(SAMPLE_ID %in% analysis_m0$SAMPLE_ID) %>%
+  mutate(CNA = safe_numeric(CNA))
+
+cna_feat <- cna_long %>%
+  mutate(
+    feature = case_when(
+      Hugo_Symbol == "PTEN" & CNA <= -1 ~ "CNA_PTEN_LOSS",
+      Hugo_Symbol == "AR" & CNA >= 1 ~ "CNA_AR_GAIN",
+      Hugo_Symbol == "RB1" & CNA <= -1 ~ "CNA_RB1_LOSS",
+      TRUE ~ NA_character_
+    ),
+    val = 1L
+  ) %>%
+  filter(!is.na(feature)) %>%
+  distinct(SAMPLE_ID, feature, val) %>%
+  tidyr::pivot_wider(names_from = feature, values_from = val, values_fill = 0L)
+
+analysis_m0g <- analysis_m0 %>%
+  left_join(mut_feat, by = "SAMPLE_ID") %>%
+  left_join(ddr_feat, by = "SAMPLE_ID") %>%
+  left_join(cna_feat, by = "SAMPLE_ID")
+
+feature_cols_needed <- c(
+  "MUT_TP53", "MUT_PTEN", "MUT_SPOP", "MUT_AR",
+  "MUT_BRCA2", "MUT_ATM", "MUT_CDK12", "MUT_RB1",
+  "MUT_DDR_ANY", "CNA_PTEN_LOSS", "CNA_AR_GAIN", "CNA_RB1_LOSS"
+)
+
+for (v in feature_cols_needed) {
+  if (!v %in% names(analysis_m0g)) analysis_m0g[[v]] <- 0L
+}
+
+analysis_m0g <- analysis_m0g %>%
+  mutate(
+    across(all_of(feature_cols_needed), ~ ifelse(is.na(.x), 0L, .x)),
+    across(all_of(feature_cols_needed), safe_factor01)
+  )
+```
+
+# Modeling dataset and descriptive output
+
+```{r model-dataset}
+log_time_eps <- 0.10
+piecewise_cuts <- c(2, 5)
+plot_time_max_cap <- 15
+min_panel_n <- 1
+
+analysis_tv <- analysis_m0g %>%
+  mutate(
+    TTM_years = safe_numeric(TTM_years),
+    TTM_event = as.integer(TTM_event),
+    CURRENT_AGE = safe_numeric(CURRENT_AGE),
+    TMB_NONSYN = safe_numeric(TMB_NONSYN),
+    SAMPLE_COVERAGE = safe_numeric(SAMPLE_COVERAGE),
+    PRIOR_TX_TO_MSK_NLP = as.character(PRIOR_TX_TO_MSK_NLP),
+    PRIOR_TX_TO_MSK_NLP = ifelse(is.na(PRIOR_TX_TO_MSK_NLP) | PRIOR_TX_TO_MSK_NLP == "", "Unknown", PRIOR_TX_TO_MSK_NLP),
+    PRIOR_TX_TO_MSK_NLP = factor(PRIOR_TX_TO_MSK_NLP),
+    PRIOR_TX_TO_MSK_NLP = if ("No prior medications" %in% levels(PRIOR_TX_TO_MSK_NLP)) {
+      stats::relevel(PRIOR_TX_TO_MSK_NLP, ref = "No prior medications")
+    } else {
+      PRIOR_TX_TO_MSK_NLP
+    },
+    PRIOR_PRIOR = as.integer(PRIOR_TX_TO_MSK_NLP == "Prior medications to MSK"),
+    PRIOR_UNKNOWN = as.integer(PRIOR_TX_TO_MSK_NLP == "Unknown"),
+    GENE_PANEL = as.character(GENE_PANEL),
+    GENE_PANEL = ifelse(is.na(GENE_PANEL) | GENE_PANEL == "", "Unknown", GENE_PANEL),
+    GENE_PANEL = collapse_rare_factor(GENE_PANEL, min_n = min_panel_n),
+    GENE_PANEL = set_ref_most_common(GENE_PANEL),
+    MUT_TP53_N = as_binary01(MUT_TP53),
+    MUT_DDR_ANY_N = as_binary01(MUT_DDR_ANY),
+    CNA_PTEN_LOSS_N = as_binary01(CNA_PTEN_LOSS),
+    AR_GAIN = as_binary01(CNA_AR_GAIN),
+    STAGE_HIGHEST_RECORDED = as.character(STAGE_HIGHEST_RECORDED),
+    STAGE4 = as.integer(stringr::str_detect(STAGE_HIGHEST_RECORDED, "Stage 4|Stage IV|IV")),
+    outcome_group = factor(ifelse(TTM_event == 1, "Metastasis", "Censored"), levels = c("Censored", "Metastasis")),
+    AR_GAIN_LABEL = factor(ifelse(AR_GAIN == 1, "AR copy-number gain", "No AR copy-number gain"),
+                           levels = c("No AR copy-number gain", "AR copy-number gain"))
+  )
+
+model_vars <- c(
+  "PATIENT_ID", "TTM_years", "TTM_event", "outcome_group",
+  "CURRENT_AGE", "PRIOR_TX_TO_MSK_NLP", "PRIOR_PRIOR", "PRIOR_UNKNOWN",
+  "TMB_NONSYN", "GENE_PANEL", "SAMPLE_COVERAGE",
+  "MUT_TP53_N", "MUT_DDR_ANY_N", "CNA_PTEN_LOSS_N", "AR_GAIN",
+  "AR_GAIN_LABEL", "STAGE4"
+)
+
+model_dat <- analysis_tv %>%
+  select(all_of(model_vars)) %>%
+  filter(!is.na(TTM_years), !is.na(TTM_event), TTM_years > 0) %>%
+  tidyr::drop_na(CURRENT_AGE, TMB_NONSYN, GENE_PANEL, SAMPLE_COVERAGE) %>%
+  mutate(
+    GENE_PANEL = droplevels(GENE_PANEL),
+    PRIOR_TX_TO_MSK_NLP = droplevels(PRIOR_TX_TO_MSK_NLP),
+    AR_GAIN_LABEL = droplevels(AR_GAIN_LABEL)
+  )
+
+qc_table <- data.frame(
+  Metric = c(
+    "Baseline non-metastatic analysis rows",
+    "Complete-case modeling rows",
+    "Observed metastasis events in modeling cohort",
+    "Censored observations in modeling cohort",
+    "Median observed time, years",
+    "Maximum observed time, years",
+    "Prior medications to MSK",
+    "Unknown prior treatment status",
+    "AR copy-number gain"
+  ),
+  Value = c(
+    nrow(analysis_m0g),
+    nrow(model_dat),
+    sum(model_dat$TTM_event == 1, na.rm = TRUE),
+    sum(model_dat$TTM_event == 0, na.rm = TRUE),
+    round(median(model_dat$TTM_years, na.rm = TRUE), 2),
+    round(max(model_dat$TTM_years, na.rm = TRUE), 2),
+    sum(model_dat$PRIOR_PRIOR == 1, na.rm = TRUE),
+    sum(model_dat$PRIOR_UNKNOWN == 1, na.rm = TRUE),
+    sum(model_dat$AR_GAIN == 1, na.rm = TRUE)
+  )
+)
+
+knitr::kable(qc_table, caption = "Complete-case modeling cohort summary.")
+```
+
+```{r focal-summary}
+focal_by_outcome_prior <- model_dat %>%
+  count(outcome_group, PRIOR_TX_TO_MSK_NLP, name = "n") %>%
+  group_by(outcome_group) %>%
+  mutate(denom = sum(n), stat = count_pct_str(n, denom)) %>%
+  ungroup() %>%
+  transmute(variable = paste0("Prior treatment: ", PRIOR_TX_TO_MSK_NLP), outcome_group, stat) %>%
+  tidyr::pivot_wider(names_from = outcome_group, values_from = stat)
+
+focal_by_outcome_ar <- model_dat %>%
+  count(outcome_group, AR_GAIN_LABEL, name = "n") %>%
+  group_by(outcome_group) %>%
+  mutate(denom = sum(n), stat = count_pct_str(n, denom)) %>%
+  ungroup() %>%
+  transmute(variable = paste0("AR status: ", AR_GAIN_LABEL), outcome_group, stat) %>%
+  tidyr::pivot_wider(names_from = outcome_group, values_from = stat)
+
+focal_cont <- bind_rows(
+  model_dat %>% group_by(outcome_group) %>% summarise(stat = median_iqr_str(TTM_years, 2), .groups = "drop") %>%
+    mutate(variable = "Observed time in years, median (Q1, Q3)"),
+  model_dat %>% group_by(outcome_group) %>% summarise(stat = median_iqr_str(CURRENT_AGE, 1), .groups = "drop") %>%
+    mutate(variable = "Age, median (Q1, Q3)")
+) %>%
+  select(variable, outcome_group, stat) %>%
+  tidyr::pivot_wider(names_from = outcome_group, values_from = stat)
+
+focal_summary_table <- bind_rows(focal_cont, focal_by_outcome_prior, focal_by_outcome_ar)
+knitr::kable(focal_summary_table, caption = "Focal covariates by observed metastasis outcome.")
+```
+
+# Kaplan-Meier summaries by focal covariates
+
+```{r km-figures, fig.width=11, fig.height=5}
+prior_palette <- c(
+  "No prior medications" = "#3B3B3B",
+  "Prior medications to MSK" = "#D55E00",
+  "Unknown" = "#009E73"
+)
+
+ar_palette <- c(
+  "No AR copy-number gain" = "#3B3B3B",
+  "AR copy-number gain" = "#0072B2"
+)
+
+max_time_plot <- min(max(model_dat$TTM_years, na.rm = TRUE), plot_time_max_cap)
+followup_x_breaks <- c(0, 2, 5, 10, 15)
+followup_x_breaks <- followup_x_breaks[followup_x_breaks <= max_time_plot]
+
+km_prior <- survfit(Surv(TTM_years, TTM_event) ~ PRIOR_TX_TO_MSK_NLP, data = model_dat)
+km_ar <- survfit(Surv(TTM_years, TTM_event) ~ AR_GAIN_LABEL, data = model_dat)
+
+km_prior_df <- km_to_df(km_prior, function(x) stringr::str_replace(x, "^PRIOR_TX_TO_MSK_NLP=", ""))
+km_ar_df <- km_to_df(km_ar, function(x) stringr::str_replace(x, "^AR_GAIN_LABEL=", ""))
+
+km_prior_plot_df <- clean_km_for_plot(km_prior_df)
+km_prior_ribbon_df <- km_prior_plot_df %>% filter(is.finite(lower), is.finite(upper))
+
+p_km_prior <- ggplot(km_prior_plot_df, aes(x = time, y = surv, color = strata, fill = strata, group = strata)) +
+  geom_ribbon(data = km_prior_ribbon_df, aes(ymin = lower, ymax = upper), alpha = 0.10, color = NA, show.legend = FALSE) +
+  geom_step(linewidth = 0.95) +
+  scale_color_manual(values = prior_palette, drop = FALSE) +
+  scale_fill_manual(values = prior_palette, drop = FALSE) +
+  scale_x_continuous(breaks = followup_x_breaks) +
+  coord_cartesian(xlim = c(0, max_time_plot), ylim = c(0, 1)) +
+  labs(title = "Kaplan-Meier curves by prior treatment status",
+       x = "Years since initial diagnosis", y = "Metastasis-free survival probability",
+       color = "Prior treatment", fill = "Prior treatment") +
+  theme_paper(base_size = 12)
+
+p_km_prior
+
+km_ar_plot_df <- clean_km_for_plot(km_ar_df)
+km_ar_ribbon_df <- km_ar_plot_df %>% filter(is.finite(lower), is.finite(upper))
+
+p_km_ar <- ggplot(km_ar_plot_df, aes(x = time, y = surv, color = strata, fill = strata, group = strata)) +
+  geom_ribbon(data = km_ar_ribbon_df, aes(ymin = lower, ymax = upper), alpha = 0.12, color = NA, show.legend = FALSE) +
+  geom_step(linewidth = 0.95) +
+  scale_color_manual(values = ar_palette, drop = FALSE) +
+  scale_fill_manual(values = ar_palette, drop = FALSE) +
+  scale_x_continuous(breaks = followup_x_breaks) +
+  coord_cartesian(xlim = c(0, max_time_plot), ylim = c(0, 1)) +
+  labs(title = "Kaplan-Meier curves by AR copy-number gain",
+       x = "Years since initial diagnosis", y = "Metastasis-free survival probability",
+       color = "AR status", fill = "AR status") +
+  theme_paper(base_size = 12)
+
+p_km_ar
+
+# ggsave("fig1_km_by_prior_treatment.png", p_km_prior, width = 7.5, height = 5.0, dpi = 400, bg = "white")
+# ggsave("fig2_km_by_ar_gain.png", p_km_ar, width = 7.5, height = 5.0, dpi = 400, bg = "white")
+```
+
+# Standard Cox model and proportional hazards diagnostics
+
+```{r standard-cox}
+standard_formula <- as.formula(
+  "Surv(TTM_years, TTM_event) ~ CURRENT_AGE + PRIOR_PRIOR + PRIOR_UNKNOWN +
+   TMB_NONSYN + GENE_PANEL + SAMPLE_COVERAGE +
+   MUT_TP53_N + MUT_DDR_ANY_N + CNA_PTEN_LOSS_N + AR_GAIN"
+)
+
+fit_standard <- coxph(standard_formula, data = model_dat, ties = "efron", x = TRUE)
+standard_results <- cox_coef_table(fit_standard, "Standard primary genomic Cox")
+
+standard_results_display <- standard_results %>%
+  transmute(
+    Covariate = label,
+    `log-HR` = round(coef, 3),
+    `SE(log-HR)` = round(se, 3),
+    `HR (95% CI)` = HR_CI,
+    `p-value` = p_value
+  )
+
+knitr::kable(standard_results_display, caption = "Full standard primary genomic Cox model coefficients.")
+```
+
+```{r ph-tests}
+ph_standard <- cox.zph(fit_standard, transform = "km")
+ph_standard_df <- zph_to_df(ph_standard, "Standard primary genomic Cox")
+
+ph_standard_display <- ph_standard_df %>%
+  transmute(
+    Term = label,
+    `Test statistic` = round(chisq, 3),
+    df = df,
+    `PH test p-value` = p_value
+  )
+
+knitr::kable(ph_standard_display, caption = "Full proportional hazards assessment for the standard primary genomic Cox model.")
+```
+
+# Log-time time-varying Cox model
+
+```{r logtime-model}
+tv_logtime_formula <- as.formula(
+  "Surv(TTM_years, TTM_event) ~ CURRENT_AGE + PRIOR_PRIOR + PRIOR_UNKNOWN +
+   TMB_NONSYN + GENE_PANEL + SAMPLE_COVERAGE +
+   MUT_TP53_N + MUT_DDR_ANY_N + CNA_PTEN_LOSS_N + AR_GAIN +
+   tt(PRIOR_PRIOR) + tt(PRIOR_UNKNOWN) + tt(AR_GAIN)"
+)
+
+fit_tv_logtime <- coxph(
+  tv_logtime_formula,
+  data = model_dat,
+  ties = "efron",
+  x = TRUE,
+  tt = function(x, t, ...) x * log(pmax(t, log_time_eps))
+)
+
+logtime_coef_results <- cox_coef_table(fit_tv_logtime, "Log-time time-varying Cox")
+
+logtime_coef_display <- logtime_coef_results %>%
+  transmute(
+    Covariate = label,
+    `log-HR coefficient` = round(coef, 3),
+    `SE(log-HR)` = round(se, 3),
+    `exp(coef) (95% CI)` = HR_CI,
+    `p-value` = p_value
+  )
+
+knitr::kable(logtime_coef_display, caption = "Full log-time time-varying Cox model coefficient table.")
+```
+
+```{r logtime-selected-hrs}
+selected_times <- c(0.5, 1, 2, 3, 5, 10)
+selected_times <- selected_times[selected_times <= max(model_dat$TTM_years, na.rm = TRUE)]
+min_time_plot <- max(0.25, log_time_eps)
+time_grid <- exp(seq(log(min_time_plot), log(max_time_plot), length.out = 250))
+
+hr_curve_logtime <- bind_rows(
+  hr_time_curve(fit_tv_logtime, "PRIOR_PRIOR", "tt(PRIOR_PRIOR)", "Prior medications vs no prior medications", time_grid, log_time_eps),
+  hr_time_curve(fit_tv_logtime, "PRIOR_UNKNOWN", "tt(PRIOR_UNKNOWN)", "Unknown prior status vs no prior medications", time_grid, log_time_eps),
+  hr_time_curve(fit_tv_logtime, "AR_GAIN", "tt(AR_GAIN)", "AR copy-number gain vs no AR gain", time_grid, log_time_eps)
+)
+
+hr_selected_logtime <- bind_rows(
+  hr_time_curve(fit_tv_logtime, "PRIOR_PRIOR", "tt(PRIOR_PRIOR)", "Prior medications vs no prior medications", selected_times, log_time_eps),
+  hr_time_curve(fit_tv_logtime, "PRIOR_UNKNOWN", "tt(PRIOR_UNKNOWN)", "Unknown prior status vs no prior medications", selected_times, log_time_eps),
+  hr_time_curve(fit_tv_logtime, "AR_GAIN", "tt(AR_GAIN)", "AR copy-number gain vs no AR gain", selected_times, log_time_eps)
+) %>%
+  mutate(`HR (95% CI)` = paste0(fmt_num(HR), " (", fmt_num(conf.low), ", ", fmt_num(conf.high), ")"))
+
+hr_selected_display <- hr_selected_logtime %>%
+  transmute(
+    Contrast = contrast,
+    `Time, years` = time_years,
+    HR = round(HR, 3),
+    `95% CI lower` = round(conf.low, 3),
+    `95% CI upper` = round(conf.high, 3)
+  )
+
+knitr::kable(hr_selected_display, caption = "Estimated hazard ratios from the log-time interaction model at selected follow-up times.")
+```
+
+```{r logtime-figure, fig.width=12, fig.height=4.4}
+contrast_palette <- c(
+  "AR copy-number gain vs no AR gain" = "#0072B2",
+  "Prior medications vs no prior medications" = "#D55E00",
+  "Unknown prior status vs no prior medications" = "#009E73"
+)
+
+contrast_short_labels <- c(
+  "AR copy-number gain vs no AR gain" = "AR gain vs no AR gain",
+  "Prior medications vs no prior medications" = "Prior medications vs none",
+  "Unknown prior status vs no prior medications" = "Unknown prior status vs none"
+)
+
+hr_plot_y_limits <- c(0.08, 2.50)
+hr_plot_y_breaks <- c(0.10, 0.20, 0.30, 0.50, 0.70, 1.00, 1.50, 2.00)
+hr_plot_y_labels <- function(x) formatC(x, format = "f", digits = 1)
+
+hr_curve_logtime_plot <- hr_curve_logtime %>%
+  filter(is.finite(HR), is.finite(conf.low), is.finite(conf.high), HR > 0, conf.low > 0, conf.high > 0) %>%
+  mutate(
+    contrast = factor(contrast, levels = names(contrast_palette)),
+    plot_label = factor(contrast_short_labels[as.character(contrast)], levels = contrast_short_labels[names(contrast_palette)])
+  )
+
+p_hr_logtime <- ggplot(hr_curve_logtime_plot, aes(x = time_years, y = HR, color = contrast, fill = contrast)) +
+  geom_hline(yintercept = 1, linetype = "dashed", linewidth = 0.45, color = "grey35") +
+  geom_ribbon(aes(ymin = conf.low, ymax = conf.high), alpha = 0.16, color = NA) +
+  geom_line(linewidth = 1.05) +
+  facet_wrap(~ plot_label, nrow = 1, scales = "fixed") +
+  scale_color_manual(values = contrast_palette, drop = FALSE) +
+  scale_fill_manual(values = contrast_palette, drop = FALSE) +
+  scale_x_continuous(breaks = followup_x_breaks) +
+  scale_y_log10(breaks = hr_plot_y_breaks, labels = hr_plot_y_labels, minor_breaks = NULL) +
+  coord_cartesian(xlim = c(0, max_time_plot), ylim = hr_plot_y_limits) +
+  labs(
+    title = "Estimated hazard ratio trajectories from the log-time interaction model",
+    subtitle = "Focal effects vary with log(time); shaded bands are pointwise 95% CIs; all panels use the same log-scale y-axis",
+    x = "Years since initial diagnosis",
+    y = "Hazard ratio, log scale"
+  ) +
+  theme_paper(base_size = 12) +
+  theme(legend.position = "none")
+
+p_hr_logtime
+
+# ggsave("fig3_logtime_hr_trajectories.png", p_hr_logtime, width = 12.0, height = 4.4, dpi = 400, bg = "white")
+```
+
+# Piecewise Cox model
+
+```{r piecewise-model}
+pw_data <- survSplit(
+  Surv(TTM_years, TTM_event) ~ .,
+  data = model_dat,
+  cut = piecewise_cuts,
+  episode = "interval_id",
+  start = "tstart",
+  end = "tstop",
+  event = "event_pw"
+)
+
+pw_data <- pw_data %>%
+  mutate(
+    time_band = factor(interval_id, levels = c(1, 2, 3), labels = c("0-2", "2-5", "5+")),
+    PRIOR_PRIOR_0_2 = PRIOR_PRIOR * as.integer(time_band == "0-2"),
+    PRIOR_PRIOR_2_5 = PRIOR_PRIOR * as.integer(time_band == "2-5"),
+    PRIOR_PRIOR_5PLUS = PRIOR_PRIOR * as.integer(time_band == "5+"),
+    PRIOR_UNKNOWN_0_2 = PRIOR_UNKNOWN * as.integer(time_band == "0-2"),
+    PRIOR_UNKNOWN_2_5 = PRIOR_UNKNOWN * as.integer(time_band == "2-5"),
+    PRIOR_UNKNOWN_5PLUS = PRIOR_UNKNOWN * as.integer(time_band == "5+"),
+    AR_GAIN_0_2 = AR_GAIN * as.integer(time_band == "0-2"),
+    AR_GAIN_2_5 = AR_GAIN * as.integer(time_band == "2-5"),
+    AR_GAIN_5PLUS = AR_GAIN * as.integer(time_band == "5+")
+  )
+
+interval_summary <- pw_data %>%
+  group_by(time_band) %>%
+  summarise(
+    risk_rows = n(),
+    unique_patients = n_distinct(PATIENT_ID),
+    events = sum(event_pw == 1, na.rm = TRUE),
+    person_years = sum(tstop - tstart, na.rm = TRUE),
+    events_per_100_person_years = 100 * events / person_years,
+    .groups = "drop"
+  )
+
+knitr::kable(interval_summary, digits = 2, caption = "Event summary by follow-up interval for the piecewise Cox analysis.")
+```
+
+```{r piecewise-fits}
+piecewise_constant_formula <- as.formula(
+  "Surv(tstart, tstop, event_pw) ~ CURRENT_AGE + PRIOR_PRIOR + PRIOR_UNKNOWN +
+   TMB_NONSYN + GENE_PANEL + SAMPLE_COVERAGE +
+   MUT_TP53_N + MUT_DDR_ANY_N + CNA_PTEN_LOSS_N + AR_GAIN +
+   strata(time_band)"
+)
+
+piecewise_tv_formula <- as.formula(
+  "Surv(tstart, tstop, event_pw) ~ CURRENT_AGE +
+   TMB_NONSYN + GENE_PANEL + SAMPLE_COVERAGE +
+   MUT_TP53_N + MUT_DDR_ANY_N + CNA_PTEN_LOSS_N +
+   PRIOR_PRIOR_0_2 + PRIOR_PRIOR_2_5 + PRIOR_PRIOR_5PLUS +
+   PRIOR_UNKNOWN_0_2 + PRIOR_UNKNOWN_2_5 + PRIOR_UNKNOWN_5PLUS +
+   AR_GAIN_0_2 + AR_GAIN_2_5 + AR_GAIN_5PLUS +
+   strata(time_band)"
+)
+
+fit_piecewise_constant_lrt <- coxph(piecewise_constant_formula, data = pw_data, ties = "efron")
+fit_piecewise_tv_lrt <- coxph(piecewise_tv_formula, data = pw_data, ties = "efron")
+fit_piecewise_tv <- coxph(update(piecewise_tv_formula, . ~ . + cluster(PATIENT_ID)), data = pw_data, ties = "efron")
+
+piecewise_hr <- bind_rows(
+  extract_one_coef_hr(fit_piecewise_tv, "PRIOR_PRIOR_0_2", "Prior medications vs no prior medications", "0-2"),
+  extract_one_coef_hr(fit_piecewise_tv, "PRIOR_PRIOR_2_5", "Prior medications vs no prior medications", "2-5"),
+  extract_one_coef_hr(fit_piecewise_tv, "PRIOR_PRIOR_5PLUS", "Prior medications vs no prior medications", "5+"),
+  extract_one_coef_hr(fit_piecewise_tv, "PRIOR_UNKNOWN_0_2", "Unknown prior status vs no prior medications", "0-2"),
+  extract_one_coef_hr(fit_piecewise_tv, "PRIOR_UNKNOWN_2_5", "Unknown prior status vs no prior medications", "2-5"),
+  extract_one_coef_hr(fit_piecewise_tv, "PRIOR_UNKNOWN_5PLUS", "Unknown prior status vs no prior medications", "5+"),
+  extract_one_coef_hr(fit_piecewise_tv, "AR_GAIN_0_2", "AR copy-number gain vs no AR gain", "0-2"),
+  extract_one_coef_hr(fit_piecewise_tv, "AR_GAIN_2_5", "AR copy-number gain vs no AR gain", "2-5"),
+  extract_one_coef_hr(fit_piecewise_tv, "AR_GAIN_5PLUS", "AR copy-number gain vs no AR gain", "5+")
+) %>%
+  mutate(
+    time_band = factor(time_band, levels = c("0-2", "2-5", "5+")),
+    `HR (95% CI)` = paste0(fmt_num(HR), " (", fmt_num(conf.low), ", ", fmt_num(conf.high), ")"),
+    p_value = fmt_p(p.value)
+  )
+
+piecewise_hr_display <- piecewise_hr %>%
+  transmute(
+    Contrast = label,
+    Interval = time_band,
+    `log-HR` = round(log_HR, 3),
+    `SE(log-HR)` = round(se_log_HR, 3),
+    `HR (95% CI)` = `HR (95% CI)`,
+    `p-value` = p_value
+  )
+
+knitr::kable(piecewise_hr_display, caption = "Full interval-specific coefficient table from the piecewise Cox model.")
+```
+
+```{r piecewise-figure, fig.width=12, fig.height=4.4}
+piecewise_hr_plot <- piecewise_hr %>%
+  filter(is.finite(HR), is.finite(conf.low), is.finite(conf.high), HR > 0, conf.low > 0, conf.high > 0) %>%
+  mutate(
+    label = factor(label, levels = names(contrast_palette)),
+    plot_label = factor(contrast_short_labels[as.character(label)], levels = contrast_short_labels[names(contrast_palette)])
+  )
+
+p_piecewise <- ggplot(piecewise_hr_plot, aes(x = time_band, y = HR, color = label, fill = label, group = label)) +
+  geom_hline(yintercept = 1, linetype = "dashed", linewidth = 0.45, color = "grey35") +
+  geom_line(linewidth = 0.85) +
+  geom_errorbar(aes(ymin = conf.low, ymax = conf.high), width = 0.10, linewidth = 0.65) +
+  geom_point(shape = 21, size = 3.1, stroke = 0.55, color = "grey20") +
+  facet_wrap(~ plot_label, nrow = 1, scales = "fixed") +
+  scale_color_manual(values = contrast_palette, drop = FALSE) +
+  scale_fill_manual(values = contrast_palette, drop = FALSE) +
+  scale_y_log10(breaks = hr_plot_y_breaks, labels = hr_plot_y_labels, minor_breaks = NULL) +
+  coord_cartesian(ylim = hr_plot_y_limits) +
+  labs(
+    title = "Piecewise Cox estimates of interval-specific hazard ratios",
+    subtitle = "Intervals are 0-2, 2-5, and 5+ years; 95% CIs use robust SEs clustered by patient; all panels use the same log-scale y-axis",
+    x = "Follow-up interval in years",
+    y = "Hazard ratio, log scale"
+  ) +
+  theme_paper(base_size = 12) +
+  theme(legend.position = "none")
+
+p_piecewise
+
+# ggsave("fig4_piecewise_interval_specific_hr.png", p_piecewise, width = 12.0, height = 4.4, dpi = 400, bg = "white")
+```
+
+# Model comparison
+
+```{r model-comparison}
+lrt_logtime <- make_lrt(
+  fit_standard,
+  fit_tv_logtime,
+  "Standard Cox vs log-time time-varying Cox for prior treatment and AR gain"
+)
+
+lrt_piecewise <- make_lrt(
+  fit_piecewise_constant_lrt,
+  fit_piecewise_tv_lrt,
+  "Piecewise Cox: constant focal effects vs interval-specific focal effects"
+)
+
+model_comparison_all <- bind_rows(lrt_logtime, lrt_piecewise)
+
+model_comparison_display <- model_comparison_all %>%
+  transmute(
+    Comparison = comparison,
+    `Reduced logLik` = round(reduced_logLik, 2),
+    `Full logLik` = round(full_logLik, 2),
+    LRT = round(LRT_statistic, 2),
+    df = df,
+    `p-value` = p_value_formatted,
+    `AIC reduced` = round(AIC_reduced, 2),
+    `AIC full` = round(AIC_full, 2)
+  )
+
+knitr::kable(model_comparison_display, caption = "Likelihood-ratio comparisons for constant-effect and time-varying focal-effect models.")
+
+# write.csv(qc_table, "table0_qc_timevarying.csv", row.names = FALSE)
+# write.csv(standard_results, "table2_standard_cox_results.csv", row.names = FALSE)
+# write.csv(ph_standard_df, "table3_standard_cox_ph_tests.csv", row.names = FALSE)
+# write.csv(logtime_coef_results, "table4_logtime_timevarying_coefficients.csv", row.names = FALSE)
+# write.csv(hr_selected_logtime, "table6_logtime_hr_at_selected_times.csv", row.names = FALSE)
+# write.csv(interval_summary, "table7_interval_event_summary.csv", row.names = FALSE)
+# write.csv(piecewise_hr, "table11_piecewise_interval_specific_hr.csv", row.names = FALSE)
+# write.csv(model_comparison_all, "table14_model_comparison_lrt_all.csv", row.names = FALSE)
+```
+
+# Session information
+
+```{r session-info}
+sessionInfo()
+```
